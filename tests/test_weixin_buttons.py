@@ -159,3 +159,61 @@ async def test_weixin_oc_media_send_reports_text_failure():
 
     assert sent is False
     assert adapter._send_items_to_session.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_weixin_oc_quote_matches_by_id_before_timestamp(event_queue):
+    bot = WeixinOCAdapter({"id": "bot"}, {}, event_queue)
+    ref_time = 1_700_000_000_000
+    # The previous bot response is closer to the reference time than CCC.
+    bot._cache_recent_message(
+        "user",
+        message_id="10",
+        sender_id="bot",
+        sender_nickname="bot",
+        timestamp=(ref_time - 1188) // 1000,
+        timestamp_ms=ref_time - 1188,
+        components=[Plain("Previous reply")],
+        message_str="Previous reply",
+    )
+    await bot._handle_inbound_message(
+        {
+            "from_user_id": "user",
+            "create_time_ms": ref_time + 1612,
+            "item_list": [{"type": 1, "msg_id": 11, "text_item": {"text": "CCC"}}],
+        }
+    )
+    original = event_queue.get_nowait().message_obj
+
+    item = {"type": 0, "msg_id": "11", "create_time_ms": ref_time}
+    reply, meta = await bot._build_reply_component_from_ref(
+        session_id="user", ref_msg={"message_item": item}
+    )
+    assert reply is not None
+    assert (reply.id, reply.sender_id, reply.message_str) == ("11", "user", "CCC")
+    assert meta.is_reply and meta.reply_to["matched_message_id"] == original.message_id
+
+    # The server ID takes precedence and can be the entire reference.
+    for ref in (
+        {"svr_id": "11"},
+        {"svr_id": "11", "message_item": {**item, "msg_id": "10"}},
+    ):
+        reply, _ = await bot._build_reply_component_from_ref(
+            session_id="user", ref_msg=ref
+        )
+        assert reply is not None and reply.id == "11"
+
+    # An explicit miss must not silently quote an unrelated message.
+    item["msg_id"] = "missing"
+    reply, meta = await bot._build_reply_component_from_ref(
+        session_id="user", ref_msg={"message_item": item}
+    )
+    assert reply is None
+    assert not meta.is_reply and not meta.reply_to["matched"]
+
+    # Older references have only a timestamp.
+    del item["msg_id"]
+    reply, _ = await bot._build_reply_component_from_ref(
+        session_id="user", ref_msg={"message_item": item}
+    )
+    assert reply is not None and reply.id == "10"

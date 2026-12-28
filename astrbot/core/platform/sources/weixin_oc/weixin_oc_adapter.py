@@ -1346,22 +1346,48 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
             )
         )
 
+    @staticmethod
+    def _first_message_id(*values: object) -> str:
+        for value in values:
+            if isinstance(value, str) and (message_id := value.strip()):
+                return message_id
+            if type(value) is int:
+                return str(value)
+        return ""
+
     def _match_recent_reply(
         self,
         session_id: str,
         *,
         ref_create_time_ms: int | None,
+        ref_message_id: str,
     ) -> tuple[WeixinOCRecentMessage | None, dict[str, Any] | None]:
-        if not session_id or ref_create_time_ms is None:
+        if not session_id or (not ref_message_id and ref_create_time_ms is None):
             return None, None
 
-        best_match: WeixinOCRecentMessage | None = None
-        best_distance: int | None = None
         self._prune_recent_message_caches()
         cache_entry = self._recent_messages.get(session_id)
         if cache_entry is None:
             return None, None
 
+        # A nearby timestamp can belong to a different sender. Only guess
+        # by time if WeChat did not supply a message ID.
+        if ref_message_id:
+            for candidate in reversed(cache_entry.messages):
+                if candidate.message_id == ref_message_id:
+                    return candidate, {
+                        "matched": True,
+                        "strategy": "exact-message-id",
+                        "matched_message_id": candidate.message_id,
+                        "matched_kind": candidate.message_kind,
+                        "confidence": 1.0,
+                    }
+            return None, None
+
+        if ref_create_time_ms is None:
+            return None, None
+        best_match: WeixinOCRecentMessage | None = None
+        best_distance: int | None = None
         for candidate in cache_entry.messages:
             distance = abs(candidate.timestamp_ms - ref_create_time_ms)
             if distance > self.REPLY_MATCH_WINDOW_MS:
@@ -1396,7 +1422,12 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
         metadata = WeixinOCReplyMeta(ref_msg=ref_msg)
         message_item = ref_msg.get("message_item")
         if not isinstance(message_item, dict):
-            return None, metadata
+            message_item = {}
+        ref_message_id = self._first_message_id(
+            ref_msg.get("svr_id"),
+            message_item.get("msg_id"),
+            message_item.get("message_id"),
+        )
 
         quoted_item_type_raw = message_item.get("type")
         try:
@@ -1445,6 +1476,7 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
             matched_message, matched_reply_to = self._match_recent_reply(
                 session_id,
                 ref_create_time_ms=ref_create_time_ms,
+                ref_message_id=ref_message_id,
             )
             if matched_message is not None:
                 quoted_components = list(matched_message.components)
@@ -1461,11 +1493,8 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
         reply_message_id = (
             matched_message.message_id
             if matched_message is not None
-            else str(
-                message_item.get("message_id")
-                or message_item.get("msg_id")
-                or f"weixin_oc_ref_{ref_create_time_ms or uuid.uuid4().hex}"
-            )
+            else ref_message_id
+            or f"weixin_oc_ref_{ref_create_time_ms or uuid.uuid4().hex}"
         )
         quoted_sender_id_raw = str(message_item.get("from_user_id") or "unknown")
         reply_sender_id_raw = (
@@ -1576,7 +1605,13 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
         if reply_component is not None:
             components.insert(0, reply_component)
         text = self._message_text_from_item_list(item_list, include_ref_text=False)
-        message_id = str(msg.get("message_id") or msg.get("msg_id") or uuid.uuid4().hex)
+        # Some messages carry the ID only on an item. Cache the same ID
+        # that a later ref_msg will supply.
+        message_id = (
+            self._first_message_id(msg.get("message_id"), msg.get("msg_id"))
+            or self._first_message_id(*(item.get("msg_id") for item in item_list))
+            or uuid.uuid4().hex
+        )
         create_time = msg.get("create_time_ms") or msg.get("create_time")
         create_time_ms: int | None = None
         if isinstance(create_time, (int, float)) and create_time > 1_000_000_000_000:
